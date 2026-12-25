@@ -1,6 +1,21 @@
-use candle_core::{Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor};
 
 use super::NormalCache;
+
+/// Room for a KV cache of `shape`. Only what has been appended to it may be read.
+///
+/// Metal's pooled allocator rounds a buffer up to a power of two and keeps it after its last
+/// use. A conversation's cache is large enough for that to matter where memory is tight, so
+/// there it gets a buffer of its own size, which is freed with its tensor.
+pub(crate) fn empty_kv(shape: &[usize], dtype: DType, device: &Device) -> Result<Tensor> {
+    #[cfg(feature = "metal")]
+    if let Device::Metal(metal) = device {
+        if crate::utils::normal::is_memory_constrained_target() {
+            return crate::paged_attention::new_metal_cache(metal, shape, dtype, "kv_cache");
+        }
+    }
+    Tensor::zeros(shape, dtype, device)
+}
 
 #[derive(Debug, Clone)]
 pub struct SingleCacheSnapshot {
@@ -106,8 +121,7 @@ impl SingleCache {
         if self.all_data.is_none() {
             let mut shape = src.dims().to_vec();
             shape[self.dim] = self.capacity_seq_len;
-            let ad = Tensor::zeros(shape, src.dtype(), src.device())?;
-            self.all_data = Some(ad);
+            self.all_data = Some(empty_kv(&shape, src.dtype(), src.device())?);
         };
 
         // Expand kv cache
@@ -124,9 +138,14 @@ impl SingleCache {
             }
             let mut shape = src.dims().to_vec();
             shape[self.dim] = self.capacity_seq_len;
-            let ad = Tensor::zeros(shape, src.dtype(), src.device())?;
+            let ad = empty_kv(&shape, src.dtype(), src.device())?;
             ad.slice_set(self.all_data.as_ref().unwrap(), self.dim, 0)?;
             self.all_data = Some(ad);
+            if crate::utils::normal::is_memory_constrained_target() {
+                // The GPU holds the old buffer until the copy is done. Wait for it, so that the
+                // layers grow one at a time instead of all being in memory twice.
+                src.device().synchronize()?;
+            }
         }
 
         let ad = self.all_data.as_mut().unwrap();

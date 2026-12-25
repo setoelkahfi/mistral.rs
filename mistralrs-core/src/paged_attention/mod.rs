@@ -33,6 +33,8 @@ pub use attention_backend::AttentionBackendKind;
 pub use cache_allocation::allocate_cache;
 #[cfg(feature = "metal")]
 pub(crate) use cache_engine::configured_metal_cache_layout;
+#[cfg(feature = "metal")]
+pub(crate) use cache_engine::new_metal_cache;
 pub use cache_engine::{CacheConfig, CacheEngine, PagedCacheType};
 use candle_core::{DType, Device};
 pub(crate) use config::with_attention_features;

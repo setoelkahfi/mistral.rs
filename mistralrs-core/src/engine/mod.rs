@@ -557,7 +557,10 @@ impl Engine {
         no_prefix_cache = no_prefix_cache
             || no_kv_cache
             || get_mut_arcmutex!(pipeline).get_metadata().no_prefix_cache
-            || prefix_cache_n == 0;
+            || prefix_cache_n == 0
+            // Without paged attention each finished conversation would keep its whole KV cache,
+            // and evicting it to the CPU frees nothing on unified memory.
+            || crate::utils::normal::is_memory_constrained_target();
 
         let search_pipeline = match search_embedding_model {
             Some(search_embedding_model) => Some(SearchPipeline::new(
