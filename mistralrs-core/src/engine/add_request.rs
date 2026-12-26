@@ -62,6 +62,20 @@ fn needs_sequence_preallocated_cache(category: &ModelCategory, paged_cache: bool
         )
 }
 
+/// How many tokens of KV cache to allocate up front for a prompt of `n_tokens`.
+///
+/// Growing the cache holds a layer's old and new buffers at once and waits for the GPU, so
+/// where memory is tight the first allocation leaves room for a reply of ordinary length.
+fn preallocated_kv_tokens(n_tokens: usize, memory_constrained: bool) -> usize {
+    const REPLY_ROOM: usize = 1024;
+    let tokens = if memory_constrained {
+        n_tokens + REPLY_ROOM
+    } else {
+        n_tokens
+    };
+    tokens.div_ceil(NormalCache::CACHE_GROW_SIZE) * NormalCache::CACHE_GROW_SIZE
+}
+
 impl Engine {
     pub async fn handle_request(self: Arc<Self>, request: Request) {
         match request {
@@ -665,8 +679,10 @@ impl Engine {
                     .as_ref()
                     .expect("If a model has a NormalCache it must have a model metadata");
                 let n_tokens = prompt_tokens.len();
-                let required_blocks = n_tokens.div_ceil(NormalCache::CACHE_GROW_SIZE);
-                let max_seq_len = required_blocks * NormalCache::CACHE_GROW_SIZE;
+                let max_seq_len = preallocated_kv_tokens(
+                    n_tokens,
+                    crate::utils::normal::is_memory_constrained_target(),
+                );
                 let mut dtype = metadata.activation_dtype;
                 // matches the f16 conversion KvCache::append applies on CPU
                 if device.is_cpu()
@@ -687,20 +703,20 @@ impl Engine {
                         continue;
                     }
 
-                    let k_shape = (
+                    let k_shape = [
                         1usize,
                         model_metadata.num_kv_heads_for_layer(layer_idx),
                         max_seq_len,
                         model_metadata.k_head_dim_for_layer(layer_idx),
-                    );
-                    let v_shape = (
+                    ];
+                    let v_shape = [
                         1usize,
                         model_metadata.num_kv_heads_for_layer(layer_idx),
                         max_seq_len,
                         model_metadata.v_head_dim_for_layer(layer_idx),
-                    );
+                    ];
 
-                    let k_seq_cache = match Tensor::zeros(k_shape, dtype, &device) {
+                    let k_seq_cache = match crate::kv_cache::empty_kv(&k_shape, dtype, &device) {
                         Ok(x) => x,
                         Err(err) => {
                             request
@@ -717,7 +733,7 @@ impl Engine {
                     let v_seq_cache = if k_shape == v_shape {
                         k_seq_cache.clone()
                     } else {
-                        match Tensor::zeros(v_shape, dtype, &device) {
+                        match crate::kv_cache::empty_kv(&v_shape, dtype, &device) {
                             Ok(x) => x,
                             Err(err) => {
                                 request
@@ -1141,6 +1157,13 @@ mod tests {
     use ahash::AHashMap;
     use indexmap::IndexMap;
     use tokenizers::{models::wordlevel::WordLevel, Tokenizer};
+
+    #[test]
+    fn preallocated_kv_leaves_room_for_a_reply_where_memory_is_tight() {
+        assert_eq!(super::preallocated_kv_tokens(3000, false), 3072);
+        assert_eq!(super::preallocated_kv_tokens(3000, true), 4096);
+        assert_eq!(super::preallocated_kv_tokens(3599, true), 5120);
+    }
 
     #[test]
     fn paged_requests_do_not_allocate_a_second_sequence_kv_cache() {

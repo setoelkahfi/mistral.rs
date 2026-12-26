@@ -12,6 +12,46 @@ fn system_memory() -> Result<(usize, usize)> {
     ))
 }
 
+/// How much more this process may allocate before jetsam kills it, including the raise from
+/// the `com.apple.developer.kernel.increased-memory-limit` entitlement.
+#[cfg(any(
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "visionos",
+    target_os = "watchos"
+))]
+fn process_available_memory() -> usize {
+    unsafe extern "C" {
+        fn os_proc_available_memory() -> libc::size_t;
+    }
+    unsafe { os_proc_available_memory() }
+}
+
+/// `(available, working_set_limit)` for Metal on Apple's mobile systems.
+///
+/// Metal keeps the engine's buffers wired, so they cannot be paged out. A process with a
+/// raised memory limit can therefore starve the rest of the system before it reaches its own
+/// limit, and the device reboots. Two bounds keep it clear of that: the working set stays
+/// within half of the physical memory, and a quarter of the process's headroom (at least
+/// 1 GiB) is left for everything else the app does.
+#[cfg(any(
+    test,
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "visionos",
+    target_os = "watchos"
+))]
+fn mobile_budget(total: usize, recommended: usize, process_available: usize) -> (usize, usize) {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let margin = usize::try_from(GIB)
+        .unwrap_or(usize::MAX)
+        .max(process_available / 4);
+    (
+        process_available.saturating_sub(margin),
+        recommended.min(total / 2),
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn system_memory() -> Result<(usize, usize)> {
     unsafe extern "C" {
@@ -224,15 +264,40 @@ impl MemoryUsage {
             Device::Metal(dev) => {
                 let (total, available) = system_memory()?;
                 let recommended = dev.device().recommended_max_working_set_size();
+                let working_set_limit = if recommended == 0 {
+                    total
+                } else {
+                    recommended.min(total)
+                };
+                let allocated = dev.current_allocated_size();
+                #[cfg(any(
+                    target_os = "ios",
+                    target_os = "tvos",
+                    target_os = "visionos",
+                    target_os = "watchos"
+                ))]
+                let (available, working_set_limit) = {
+                    // The system-wide free figure from `sysinfo` says nothing about
+                    // what this process may use, so it is replaced by the process's own.
+                    let process_available = process_available_memory();
+                    let budget = mobile_budget(total, working_set_limit, process_available);
+                    tracing::debug!(
+                        total,
+                        system_free = available,
+                        process_available,
+                        recommended,
+                        allocated,
+                        available = budget.0,
+                        working_set_limit = budget.1,
+                        "Metal memory budget"
+                    );
+                    budget
+                };
                 Ok(DeviceMemory::Unified {
                     total,
                     available,
-                    allocated: dev.current_allocated_size(),
-                    working_set_limit: if recommended == 0 {
-                        total
-                    } else {
-                        recommended.min(total)
-                    },
+                    allocated,
+                    working_set_limit,
                 })
             }
             #[cfg(not(feature = "metal"))]
@@ -584,5 +649,30 @@ mod tests {
         stat.active_count -= TRANSFER_PAGES;
         stat.wire_count += TRANSFER_PAGES;
         assert_eq!(available_pages(&stat), before - TRANSFER_PAGES as usize);
+    }
+}
+
+#[cfg(test)]
+mod mobile_budget_tests {
+    use super::mobile_budget;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn gib(n: u64) -> usize {
+        usize::try_from(n * GIB).unwrap_or(usize::MAX)
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn large_headroom_is_capped_by_half_the_memory_and_a_margin() {
+        let (available, working_set_limit) = mobile_budget(gib(8), gib(6), gib(6));
+        assert_eq!(working_set_limit, gib(4));
+        assert_eq!(available, gib(6) - gib(6) / 4);
+    }
+
+    #[test]
+    fn small_headroom_is_never_inflated() {
+        let (available, _) = mobile_budget(gib(3), gib(2), gib(1) / 2);
+        assert_eq!(available, 0);
     }
 }

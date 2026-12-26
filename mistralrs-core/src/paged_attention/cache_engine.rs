@@ -362,13 +362,13 @@ impl CacheEngine {
                         (
                             new_metal_cache(
                                 dev,
-                                shape(model_config.k_head_dim_for_layer(layer_idx)),
+                                &shape(model_config.k_head_dim_for_layer(layer_idx)),
                                 dtype,
                                 "k_cache",
                             )?,
                             new_metal_cache(
                                 dev,
-                                shape(model_config.v_head_dim_for_layer(layer_idx)),
+                                &shape(model_config.v_head_dim_for_layer(layer_idx)),
                                 dtype,
                                 "v_cache",
                             )?,
@@ -680,9 +680,9 @@ fn new_kv_buffer(
 }
 
 #[cfg(feature = "metal")]
-fn new_metal_cache(
+pub(crate) fn new_metal_cache(
     dev: &candle_core::MetalDevice,
-    shape: [usize; 4],
+    shape: &[usize],
     dtype: DType,
     name: &str,
 ) -> Result<Tensor> {
@@ -691,7 +691,7 @@ fn new_metal_cache(
     let elem_count = shape.iter().product();
     let buffer = new_kv_buffer(dev, elem_count, dtype, name)?;
     let storage = Storage::Metal(MetalStorage::new(buffer, dev.clone(), elem_count, dtype));
-    Ok(Tensor::from((storage, Shape::from_dims(&shape))))
+    Ok(Tensor::from((storage, Shape::from_dims(shape))))
 }
 
 #[cfg(test)]
@@ -722,7 +722,7 @@ mod tests {
         device.synchronize()?;
         let metal = device.as_metal_device()?;
         let before = metal.device().current_allocated_size();
-        let cache = new_metal_cache(metal, [1, 1, 1, ELEMENTS], DType::F32, "lifetime-test")?;
+        let cache = new_metal_cache(metal, &[1, 1, 1, ELEMENTS], DType::F32, "lifetime-test")?;
         let allocated = metal.device().current_allocated_size();
         assert!(allocated >= before + ELEMENTS * DType::F32.size_in_bytes());
         let alias = cache.clone();

@@ -806,6 +806,8 @@ pub(crate) struct ModelForwardContext<'a> {
     recurrent_metadata: Option<RecurrentMetadata>,
     recurrent_batch_kind: Option<RecurrentBatchKind>,
     requires_full_prefill_queries: bool,
+    /// Where the current piece of a prompt starts, when a model feeds it in pieces.
+    prompt_chunk_start: usize,
 }
 
 #[allow(dead_code)]
@@ -821,6 +823,7 @@ impl<'a> ModelForwardContext<'a> {
             cache: ForwardCache::from_paged(metadata),
             positions: ForwardPositions::Text { seqlen_offsets },
             rope_positions: HashMap::new(),
+            prompt_chunk_start: 0,
             context_lens,
             position_ids,
             flash_params,
@@ -841,6 +844,7 @@ impl<'a> ModelForwardContext<'a> {
             cache,
             positions: ForwardPositions::Text { seqlen_offsets },
             rope_positions: HashMap::new(),
+            prompt_chunk_start: 0,
             context_lens,
             position_ids,
             flash_params,
@@ -971,9 +975,27 @@ impl<'a> ModelForwardContext<'a> {
         let location = device.location();
         let key = (location, seq_len);
         if let std::collections::hash_map::Entry::Vacant(entry) = self.rope_positions.entry(key) {
-            entry.insert(text_positions_tensor(seqlen_offsets, seq_len, device)?);
+            let offsets: Vec<usize> = seqlen_offsets
+                .iter()
+                .map(|offset| offset + self.prompt_chunk_start)
+                .collect();
+            entry.insert(text_positions_tensor(&offsets, seq_len, device)?);
         }
         Ok(self.rope_positions.get(&key))
+    }
+
+    /// Whether this prompt may be fed to the model in pieces: one sequence, on the normal KV
+    /// cache, with positions this context derives itself.
+    pub(crate) fn can_split_prompt(&self) -> bool {
+        matches!(self.cache, ForwardCache::Normal(_) | ForwardCache::None)
+            && matches!(self.positions, ForwardPositions::Text { seqlen_offsets } if seqlen_offsets.len() == 1)
+            && !self.flash_params.packed
+    }
+
+    /// Shifts the positions of the next forward to `start` tokens into the prompt.
+    pub(crate) fn set_prompt_chunk_start(&mut self, start: usize) {
+        self.prompt_chunk_start = start;
+        self.rope_positions.clear();
     }
 
     pub(crate) fn text_positions_from_offsets(
@@ -2081,6 +2103,12 @@ pub trait Pipeline:
                                 load_preallocated_cache,
                             )?,
                             _ => unreachable!("Unreachable PRE cache op."),
+                        }
+                        if input_seqs.len() == 1
+                            && matches!(post_op, CacheInstruction::Out)
+                            && crate::utils::normal::is_memory_constrained_target()
+                        {
+                            input_seqs[0].release_outgrown_cache();
                         }
                     }
 

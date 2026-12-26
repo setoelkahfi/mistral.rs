@@ -540,34 +540,87 @@ impl Model {
         input_embeds: Tensor,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        let mut xs = input_embeds;
         let cache = &mut self.cache.normal().0;
-        let mask_cache = ctx.mask_cache(cache);
-        let attention_mask = CausalMasker.make_causal_mask(
-            input_ids,
-            &mask_cache,
-            xs.dtype(),
-            &CausalMaskConfig {
-                sliding_window: self.sliding_window,
-                ..Default::default()
-            },
-        )?;
-        // PagedAttention prompt chunking
-        let attention_mask = if ctx.is_first_prompt_chunk() {
-            attention_mask
-        } else {
-            AttentionMask::None
+        let seq_len = input_embeds.dim(1)?;
+        // Attention over a whole prompt takes memory that grows with the square of its length,
+        // which an app on Apple's mobile systems cannot afford. There, a long prompt goes
+        // through the layers in pieces, each one attending to what the KV cache already holds.
+        let chunk = match prompt_chunk_tokens() {
+            Some(chunk)
+                if seq_len > chunk
+                    && input_embeds.dim(0)? == 1
+                    && self.paged_attn_is_off()
+                    && ctx.can_split_prompt() =>
+            {
+                chunk
+            }
+            _ => seq_len,
         };
-        let attention_mask = DeviceMappedMask::new(attention_mask, &*self.mapper)?;
-        for (i, layer) in self.layers.iter().enumerate() {
-            xs = self.mapper.map(xs, i)?;
-            xs = layer.forward(&xs, &attention_mask.get(xs.device()), &mut cache[i], ctx, i)?;
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        while start < seq_len {
+            let len = chunk.min(seq_len - start);
+            let (ids, mut xs) = if len == seq_len {
+                (input_ids.clone(), input_embeds.clone())
+            } else {
+                ctx.set_prompt_chunk_start(start);
+                (
+                    input_ids.narrow(1, start, len)?,
+                    input_embeds.narrow(1, start, len)?.contiguous()?,
+                )
+            };
+            let mask_cache = ctx.mask_cache(cache);
+            let attention_mask = CausalMasker.make_causal_mask(
+                &ids,
+                &mask_cache,
+                xs.dtype(),
+                &CausalMaskConfig {
+                    sliding_window: self.sliding_window,
+                    ..Default::default()
+                },
+            )?;
+            // PagedAttention prompt chunking
+            let attention_mask = if ctx.is_first_prompt_chunk() {
+                attention_mask
+            } else {
+                AttentionMask::None
+            };
+            let attention_mask = DeviceMappedMask::new(attention_mask, &*self.mapper)?;
+            for (i, layer) in self.layers.iter().enumerate() {
+                xs = self.mapper.map(xs, i)?;
+                xs = layer.forward(&xs, &attention_mask.get(xs.device()), &mut cache[i], ctx, i)?;
+            }
+            if len != seq_len {
+                // Release this piece's working buffers before the next one.
+                xs.device().synchronize()?;
+            }
+            pieces.push(xs);
+            start += len;
         }
+        ctx.set_prompt_chunk_start(0);
+        let xs = if pieces.len() == 1 {
+            pieces.remove(0)
+        } else {
+            Tensor::cat(&pieces, 1)?
+        };
         let xs = xs.to_device(&self.device)?;
         let xs = xs.apply(&self.norm)?;
         let xs = ctx.logits(&xs)?;
         ctx.lm_head(&*self.lm_head, &xs)
     }
+}
+
+impl Model {
+    fn paged_attn_is_off(&self) -> bool {
+        self.layers
+            .iter()
+            .all(|layer| layer.self_attn.paged_attn.is_none())
+    }
+}
+
+/// How many prompt tokens go through the model at once, or `None` for the whole prompt.
+fn prompt_chunk_tokens() -> Option<usize> {
+    crate::utils::normal::is_memory_constrained_target().then_some(512)
 }
 
 impl IsqModel for Model {

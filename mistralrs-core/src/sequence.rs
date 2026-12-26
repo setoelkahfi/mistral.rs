@@ -1382,6 +1382,23 @@ impl Sequence {
         self.seq_preallocated_cache.as_ref()
     }
 
+    /// Drop this sequence's hold on cache tensors that the coming step replaces.
+    ///
+    /// The pipeline has the same tensors and hands them back after the step. A full layer gets
+    /// a larger buffer during it, and would otherwise be in memory twice until every layer has
+    /// grown. Layers with room left are kept, because a step that fails is retried from them.
+    pub(crate) fn release_outgrown_cache(&mut self) {
+        self.seq_preallocated_cache = None;
+        for cache in self.normal_cache.iter_mut().flatten() {
+            if let KvCache::Normal { k, v } = cache {
+                if k.current_seq_len == k.capacity_seq_len {
+                    k.all_data = None;
+                    v.all_data = None;
+                }
+            }
+        }
+    }
+
     pub fn normal_cache(&mut self) -> &mut Vec<Option<KvCache>> {
         &mut self.normal_cache
     }

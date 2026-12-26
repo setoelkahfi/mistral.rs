@@ -27,6 +27,7 @@ pub use hybrid_cache::{
     RecurrentStateLayout, RecurrentStatePool, RecurrentStateSnapshot, RecurrentStateSpec,
 };
 pub use rotating_cache::{RotatingCache, RotatingCacheSnapshot};
+pub(crate) use single_cache::empty_kv;
 pub use single_cache::{SingleCache, SingleCacheSnapshot};
 
 pub trait CacheManager<T: CacheManagerMixin + MetadataMixin + ?Sized> {
@@ -491,6 +492,10 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
     ) -> Result<()> {
         let mut new_k_cache = Vec::new();
         let mut new_v_cache = Vec::new();
+        // A copy of the cache can be as large as the model. With one sequence, and no prefix
+        // cache that might hold the same tensors (it is off on these targets), the pipeline
+        // can use the sequence's own, as it does after `clone_out_cache`.
+        let share = seqs.len() == 1 && crate::utils::normal::is_memory_constrained_target();
 
         for layer in 0..pipeline.get_metadata().num_hidden_layers {
             // Preallocate combined k and v caches across all sequences, avoiding Tensor::cat copies
@@ -508,9 +513,11 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     continue;
                 };
                 match cache {
-                    KvCache::Normal { k, v } => {
-                        (k.all_data.clone().unwrap(), v.all_data.clone().unwrap())
-                    }
+                    KvCache::Normal { k, v } => match (&k.all_data, &v.all_data) {
+                        (Some(k), Some(v)) => (k.clone(), v.clone()),
+                        // See `Sequence::release_outgrown_cache`.
+                        _ => candle_core::bail!("the step that grew this KV cache failed"),
+                    },
                     KvCache::Rotating { k, v } => {
                         (k.all_data.clone().unwrap(), v.all_data.clone().unwrap())
                     }
@@ -521,6 +528,11 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     }
                 }
             };
+            if share && first_k.is_contiguous() && first_v.is_contiguous() {
+                new_k_cache.push(Some(first_k));
+                new_v_cache.push(Some(first_v));
+                continue;
+            }
             // Build dims for batched cache
             let mut dims_k = first_k.dims().to_vec();
             let mut dims_v = first_v.dims().to_vec();
@@ -834,6 +846,18 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                 v_caches[0].clone()
             };
 
+            // The sequence's template tensor stays allocated for as long as the sequence does.
+            // With one sequence it can be the key cache itself. The value cache still needs its
+            // own, since the template may be one tensor for both.
+            let k_data = if seqs.len() == 1
+                && crate::utils::normal::is_memory_constrained_target()
+                && k_cache.is_contiguous()
+            {
+                k_cache.clone()
+            } else {
+                empty_kv(k_cache.dims(), k_cache.dtype(), k_cache.device()).unwrap()
+            };
+
             // Use this for the various parameters. Assumes all seqs are from one model.
             match &old_caches[layer_idx] {
                 KvCache::Normal { k, .. } => {
@@ -842,14 +866,17 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
 
                     let cache = KvCache::Normal {
                         k: SingleCache {
-                            all_data: Some(k_cache.zeros_like().unwrap()),
+                            all_data: Some(k_data),
                             dim: template_cache_dim,
                             current_seq_len: 0,
                             max_seq_len: template_cache_msl,
                             capacity_seq_len: k_cache.dims()[template_cache_dim],
                         },
                         v: SingleCache {
-                            all_data: Some(v_cache.zeros_like().unwrap()),
+                            all_data: Some(
+                                empty_kv(v_cache.dims(), v_cache.dtype(), v_cache.device())
+                                    .unwrap(),
+                            ),
                             dim: template_cache_dim,
                             current_seq_len: 0,
                             max_seq_len: template_cache_msl,

@@ -191,6 +191,18 @@ impl TryIntoDType for ModelDType {
     }
 }
 
+/// Whether this build targets Apple's mobile systems, where an app has a few GB at most and
+/// the KV cache of a single conversation is a large part of it. Code that trades memory for
+/// speed picks the smaller option there.
+pub(crate) fn is_memory_constrained_target() -> bool {
+    cfg!(any(
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "visionos",
+        target_os = "watchos"
+    ))
+}
+
 /// Returns `true` if the given device has integrated/unified memory where CPU and GPU
 /// share the same physical memory. This includes:
 /// - Metal (Apple Silicon)
